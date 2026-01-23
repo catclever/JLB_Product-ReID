@@ -19,5 +19,6 @@ data/
 
 # models
 *.pt
+local_models
 
 
