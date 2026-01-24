@@ -195,6 +195,26 @@ class HierarchicalReID:
         final_indices = [i for i in active_indices if i not in remove_in_iou]
         return np.array(final_indices)
 
+    def get_tiles(self, W, H, tile_size=2000, overlap=0.2):
+        tiles = []
+        stride = int(tile_size * (1 - overlap))
+        
+        y_steps = range(0, H, stride)
+        x_steps = range(0, W, stride)
+        
+        for y in y_steps:
+            for x in x_steps:
+                # Calculate coordinates
+                x2 = min(x + tile_size, W)
+                y2 = min(y + tile_size, H)
+                x1 = max(0, x2 - tile_size) # Adjust back if at edge
+                y1 = max(0, y2 - tile_size)
+                
+                tiles.append((x1, y1, x2, y2))
+                
+        # Deduplicate tiles (just in case logic produces duplicates at edges)
+        return list(set(tiles))
+
     def run(self, target_path, output_path, series_thr=0.4, sku_thr=0.4):
         print(f"Processing {target_path}...")
         try:
@@ -203,9 +223,60 @@ class HierarchicalReID:
             return
         
         W, H = target_img.size
-        boxes, scores = self.detect_boxes(target_img)
         
-        # Filter huge boxes
+        # Tiling Logic
+        TILE_SIZE = 2000
+        OVERLAP = 0.20
+        
+        all_boxes = []
+        all_scores = []
+        
+        if W > TILE_SIZE or H > TILE_SIZE:
+            print(f"  Image size {W}x{H} exceeds limit. Running tiled inference...")
+            tiles = self.get_tiles(W, H, TILE_SIZE, OVERLAP)
+            print(f"  > Split into {len(tiles)} tiles.")
+            
+            for i, (tx1, ty1, tx2, ty2) in enumerate(tiles):
+                tile_img = target_img.crop((tx1, ty1, tx2, ty2))
+                t_boxes, t_scores = self.detect_boxes(tile_img)
+                
+                if len(t_boxes) > 0:
+                    # Filter huge boxes locally first
+                    valid_mask = []
+                    tile_area = (tx2-tx1) * (ty2-ty1)
+                    for b in t_boxes:
+                        bw = b[2] - b[0]
+                        bh = b[3] - b[1]
+                        if (bw * bh) > 0.95 * tile_area:
+                            valid_mask.append(False)
+                        else:
+                            valid_mask.append(True)
+                    t_boxes = t_boxes[np.array(valid_mask)]
+                    t_scores = t_scores[np.array(valid_mask)]
+                
+                if len(t_boxes) > 0:
+                    # Offset back to global coordinates
+                    t_boxes[:, 0] += tx1
+                    t_boxes[:, 1] += ty1
+                    t_boxes[:, 2] += tx1
+                    t_boxes[:, 3] += ty1
+                    
+                    all_boxes.append(t_boxes)
+                    all_scores.append(t_scores)
+        else:
+            # Standard single pass
+            boxes, scores = self.detect_boxes(target_img)
+            all_boxes.append(boxes)
+            all_scores.append(scores)
+            
+        if not all_boxes:
+            boxes = np.empty((0, 4), dtype=np.float32)
+            scores = np.empty((0,), dtype=np.float32)
+        else:
+            boxes = np.concatenate(all_boxes, axis=0)
+            scores = np.concatenate(all_scores, axis=0)
+        
+        # Filter huge boxes (Global check)
         img_area = W * H
         valid_mask = []
         for b in boxes:
@@ -220,12 +291,13 @@ class HierarchicalReID:
             boxes = boxes[np.array(valid_mask)]
             scores = scores[np.array(valid_mask)]
 
-
-
+        # Global Merge (Handles overlap between tiles)
         if len(boxes) > 0:
             keep_idxs = self.filter_boxes(boxes)
             boxes = boxes[keep_idxs]
             scores = scores[keep_idxs]
+        
+        print(f"  > Found {len(boxes)} objects after merge.")
         
         final_results = []
         w, h = target_img.size
