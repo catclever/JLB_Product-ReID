@@ -53,56 +53,53 @@ class HybridReID:
         return emb
 
     def build_gallery(self, root_dir, max_prompts_per_sku=5):
-        """
-        Loads images from root_dir.
-        Structure: root_dir/Series/SKU/*.jpg
-        
-        1. For Owl-ViT: Collects up to `max_prompts_per_sku` images per SKU as Visual Prompts.
-        2. For DINOv2: Computes the MEAN feature (Prototype) for each SKU using ALL available images.
-        """
         print(f"Building Gallery from {root_dir}...")
         
-        total_prompts = 0
-        
-        for series_name in os.listdir(root_dir):
-            series_path = os.path.join(root_dir, series_name)
-            if not os.path.isdir(series_path) or series_name.startswith("."): continue
+        for entry_name in os.listdir(root_dir):
+            entry_path = os.path.join(root_dir, entry_name)
+            if not os.path.isdir(entry_path) or entry_name.startswith("."): continue
             
-            for sku_name in os.listdir(series_path):
-                sku_path = os.path.join(series_path, sku_name)
-                if not os.path.isdir(sku_path) or sku_name.startswith("."): continue
-                
-                sku_embs = []
-                sku_imgs = []
-                
-                # Load images
-                files = sorted([f for f in os.listdir(sku_path) if f.lower().endswith(('.jpg', '.png'))])
-                
-                for i, fname in enumerate(files):
-                    fpath = os.path.join(sku_path, fname)
-                    try:
-                        img = Image.open(fpath).convert("RGB")
-                        # For Owl-ViT Prompts
-                        if i < max_prompts_per_sku:
-                            self.gallery_prompts.append(img)
-                        
-                        # For DINOv2 Prototype
-                        emb = self.extract_dino_feature(img)
-                        sku_embs.append(emb)
-                        
-                    except Exception as e:
-                        print(f"Error loading {fpath}: {e}")
-                
-                if sku_embs:
-                    # Compute DINO Prototype
-                    proto = torch.mean(torch.cat(sku_embs, dim=0), dim=0, keepdim=True)
-                    proto = F.normalize(proto, p=2, dim=-1)
-                    self.gallery_features[sku_name] = proto
-                    self.sku_list.append(sku_name)
-                    print(f"  Loaded SKU '{sku_name}': {len(sku_embs)} samples (Using {min(len(files), max_prompts_per_sku)} as prompts)")
+            # Check if Leaf (contains images directly)
+            has_images = any(f.lower().endswith(('.jpg', '.png')) for f in os.listdir(entry_path))
+            
+            if has_images:
+                # Treated as LEAF Class (Single Level)
+                # entry_name is the SKU name
+                self._load_sku(entry_path, entry_name, max_prompts_per_sku)
+            else:
+                # Treated as SERIES (Two Level)
+                # entry_name is Series, subfolders are SKUs
+                for sku_name in os.listdir(entry_path):
+                    sku_path = os.path.join(entry_path, sku_name)
+                    if not os.path.isdir(sku_path) or sku_name.startswith("."): continue
+                    self._load_sku(sku_path, sku_name, max_prompts_per_sku)
 
         print(f"Gallery Built. Total Visual Prompts (Owl-ViT): {len(self.gallery_prompts)}")
         print(f"Total SKU Prototypes (DINOv2): {len(self.gallery_features)}")
+
+    def _load_sku(self, sku_path, sku_name, max_prompts):
+        sku_embs = []
+        files = sorted([f for f in os.listdir(sku_path) if f.lower().endswith(('.jpg', '.png'))])
+        
+        for i, fname in enumerate(files):
+            fpath = os.path.join(sku_path, fname)
+            try:
+                img = Image.open(fpath).convert("RGB")
+                # For Owl-ViT Prompts
+                if i < max_prompts:
+                    self.gallery_prompts.append(img)
+                
+                # For DINOv2 Prototype
+                emb = self.extract_dino_feature(img)
+                sku_embs.append(emb)
+            except: pass
+            
+        if sku_embs:
+            proto = torch.mean(torch.cat(sku_embs, dim=0), dim=0, keepdim=True)
+            proto = F.normalize(proto, p=2, dim=-1)
+            self.gallery_features[sku_name] = proto
+            self.sku_list.append(sku_name)
+            print(f"  Loaded SKU '{sku_name}': {len(sku_embs)} samples (Using {min(len(files), max_prompts)} as prompts)")
 
     def detect_owl(self, target_img, box_threshold=0.1):
         """
@@ -179,6 +176,71 @@ class HybridReID:
         
         return all_boxes, all_scores
 
+    def get_tiles(self, W, H, tile_size=800, overlap=0.2):
+        tiles = []
+        stride = int(tile_size * (1 - overlap))
+        
+        y_steps = range(0, H, stride)
+        x_steps = range(0, W, stride)
+        
+        for y in y_steps:
+            for x in x_steps:
+                x2 = min(x + tile_size, W)
+                y2 = min(y + tile_size, H)
+                x1 = max(0, x2 - tile_size)
+                y1 = max(0, y2 - tile_size)
+                tiles.append((x1, y1, x2, y2))
+        return list(set(tiles))
+
+    def filter_boxes(self, boxes):
+        n = len(boxes)
+        if n == 0: return np.array([])
+        
+        areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+        keep = np.ones(n, dtype=bool)
+        
+        # 0. Deduplicate
+        for i in range(n):
+            for j in range(i + 1, n):
+                if np.allclose(boxes[i], boxes[j], atol=1.0):
+                    keep[j] = False
+
+        # 1. Containment Filter
+        active_indices = np.where(keep)[0]
+        for i in active_indices:
+            for j in active_indices:
+                if i == j: continue
+                if (boxes[i, 0] <= boxes[j, 0] and boxes[i, 1] <= boxes[j, 1] and 
+                    boxes[i, 2] >= boxes[j, 2] and boxes[i, 3] >= boxes[j, 3]):
+                    keep[i] = False 
+        
+        # 2. IoU > 0.7 Filter (Keep Larger)
+        active_indices = np.where(keep)[0]
+        remove_in_iou = set()
+        for i in active_indices:
+            for j in active_indices:
+                if i >= j: continue
+                if i in remove_in_iou or j in remove_in_iou: continue
+                
+                xx1 = max(boxes[i, 0], boxes[j, 0])
+                yy1 = max(boxes[i, 1], boxes[j, 1])
+                xx2 = min(boxes[i, 2], boxes[j, 2])
+                yy2 = min(boxes[i, 3], boxes[j, 3])
+                w = max(0, xx2 - xx1)
+                h = max(0, yy2 - yy1)
+                inter = w * h
+                union = areas[i] + areas[j] - inter
+                iou = inter / union if union > 0 else 0
+                
+                if iou > 0.7:
+                    if areas[i] >= areas[j]:
+                        remove_in_iou.add(j)
+                    else:
+                        remove_in_iou.add(i)
+        
+        final_indices = [i for i in active_indices if i not in remove_in_iou]
+        return np.array(final_indices)
+
     def nms_global(self, boxes, scores, iou_threshold=0.5):
         if len(boxes) == 0: return boxes, scores
         
@@ -197,7 +259,7 @@ class HybridReID:
             # or we can use a simple greedy loop.
             return boxes, scores 
 
-    def run(self, target_path, output_path, box_thr=0.1, series_thr=0.4, sku_thr=0.4):
+    def run(self, target_path, output_path, box_thr=0.1, series_thr=0.4, sku_thr=0.4, tile_size=800):
         print(f"Processing {target_path}...")
         try:
             target_img = Image.open(target_path).convert("RGB")
@@ -205,12 +267,45 @@ class HybridReID:
         
         # 1. Detection (Owl-ViT)
         t0 = time.time()
-        boxes, scores = self.detect_owl(target_img, box_threshold=box_thr)
+        W, H = target_img.size
+        
+        all_boxes = []
+        all_scores = []
+        
+        if W > tile_size or H > tile_size:
+            print(f"  Large image ({W}x{H}). Running tiled inference (Tile: {tile_size})...")
+            tiles = self.get_tiles(W, H, tile_size, overlap=0.2)
+            
+            for (tx1, ty1, tx2, ty2) in tiles:
+                tile_img = target_img.crop((tx1, ty1, tx2, ty2))
+                t_boxes, t_scores = self.detect_owl(tile_img, box_threshold=box_thr)
+                
+                if len(t_boxes) > 0:
+                     t_boxes[:, [0, 2]] += tx1
+                     t_boxes[:, [1, 3]] += ty1
+                     all_boxes.append(t_boxes)
+                     all_scores.append(t_scores)
+        else:
+            boxes, scores = self.detect_owl(target_img, box_threshold=box_thr)
+            all_boxes.append(boxes)
+            all_scores.append(scores)
+            
+        if not all_boxes:
+            boxes = np.empty((0, 4))
+            scores = np.empty((0,))
+        else:
+            boxes = np.concatenate(all_boxes, axis=0)
+            scores = np.concatenate(all_scores, axis=0)
+
         print(f"  Owl-ViT detected {len(boxes)} candidates in {time.time()-t0:.2f}s")
         
-        # Global NMS to merge overlapping detections from different prompts
-        boxes, scores = self.nms_global(boxes, scores, iou_threshold=0.4)
-        print(f"  After NMS: {len(boxes)} candidates")
+        # Global Filter (Containment + IoU) instead of basic NMS
+        if len(boxes) > 0:
+            keep = self.filter_boxes(boxes)
+            boxes = boxes[keep]
+            scores = scores[keep]
+
+        print(f"  After Filter: {len(boxes)} candidates")
         
         final_results = []
         W, H = target_img.size
@@ -249,26 +344,58 @@ class HybridReID:
         # Visualize
         self.visualize(target_img, final_results, output_path)
     
+    def get_color(self, label):
+        import hashlib
+        hash_object = hashlib.md5(label.encode())
+        hex_hash = hash_object.hexdigest()
+        r = int(hex_hash[0:2], 16)
+        g = int(hex_hash[2:4], 16)
+        b = int(hex_hash[4:6], 16)
+        if r+g+b < 200:
+            r = min(255, r+100)
+            g = min(255, g+100)
+            b = min(255, b+100)
+        return (r, g, b)
+
     def visualize(self, img, results, output_path):
         draw = ImageDraw.Draw(img)
-        try:
-            font = ImageFont.truetype("/System/Library/Fonts/PingFang.ttc", 30)
-        except:
+        
+        # Font Search
+        font_candidates = [
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf" 
+        ]
+        font = None
+        for font_path in font_candidates:
+            if os.path.exists(font_path):
+                try:
+                    font = ImageFont.truetype(font_path, 25)
+                    break
+                except: continue
+        
+        if font is None:
             font = ImageFont.load_default()
             
         for res in results:
             box = res['box']
-            color = (0, 255, 0) if not res['is_uncertain'] else (255, 165, 0)
+            sku = res['sku']
+            is_uncertain = res.get('is_uncertain', False)
             
-            draw.rectangle(box, outline=color, width=4)
+            if is_uncertain:
+                color = (128, 128, 128)
+                label = f"{sku}?"
+            else:
+                color = self.get_color(sku)
+                label = sku
             
-            label = f"{res['sku']} ({res['score']:.2f})"
-            # Also show owl score?
-            # label += f" | Owl:{res['owl_score']:.2f}"
+            draw.rectangle(box, outline=color, width=3)
             
-            if res['is_uncertain']: label += "?"
-            
-            draw.text((box[0], box[1]-30), label, fill=color, font=font)
+            text_y = max(0, box[1]-30)
+            bbox = draw.textbbox((box[0], text_y), label, font=font)
+            draw.rectangle(bbox, fill="black")
+            draw.text((box[0], text_y), label, fill=color, font=font)
             
         img.save(output_path)
         print(f"Saved result to {output_path}")
@@ -279,17 +406,19 @@ def main():
     parser.add_argument("--gallery_dir", default="data/gallery_hierarchical")
     parser.add_argument("--output_dir", default="results_owl")
     parser.add_argument("--box_thr", type=float, default=0.6)
+    parser.add_argument("--max_prompts", type=int, default=20)
+    parser.add_argument("--tile_size", type=int, default=800)
     
     args = parser.parse_args()
     
     os.makedirs(args.output_dir, exist_ok=True)
     
     reid = HybridReID()
-    reid.build_gallery(args.gallery_dir)
+    reid.build_gallery(args.gallery_dir, max_prompts_per_sku=args.max_prompts)
     
     if os.path.isfile(args.test_path):
         out_name = os.path.basename(args.test_path).replace(".jpg", "_owl.jpg")
-        reid.run(args.test_path, os.path.join(args.output_dir, out_name), box_thr=args.box_thr)
+        reid.run(args.test_path, os.path.join(args.output_dir, out_name), box_thr=args.box_thr, tile_size=args.tile_size)
     elif os.path.isdir(args.test_path):
         print(f"Scanning {args.test_path}...")
         for root, dirs, files in os.walk(args.test_path):
@@ -305,7 +434,7 @@ def main():
                          save_name = f"{rel_path}_{fname}".replace("/", "_")
                     
                     out_path = os.path.join(args.output_dir, save_name)
-                    reid.run(input_path, out_path, box_thr=args.box_thr)
+                    reid.run(input_path, out_path, box_thr=args.box_thr, tile_size=args.tile_size)
 
 if __name__ == "__main__":
     main()
