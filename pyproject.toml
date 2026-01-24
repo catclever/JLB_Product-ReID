@@ -16,4 +16,5 @@ dependencies = [
     "clip @ git+https://github.com/ultralytics/CLIP.git",
     "sentencepiece>=0.2.0",
     "einops>=0.8.0",
+    "scikit-learn>=1.5.0",
 ]

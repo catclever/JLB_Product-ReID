@@ -4,7 +4,7 @@ import argparse
 import torch
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from ultralytics import YOLO
+from transformers import AutoProcessor, AutoModelForZeroShotObjectDetection
 
 def filter_contained_boxes(boxes, scores):
     """
@@ -68,18 +68,13 @@ def draw_boxes(image, boxes, scores, color, font):
         draw.text((x1 + 5, y1), label, fill="white", font=font)
 
 def main():
-    parser = argparse.ArgumentParser(description="Detection Only with YOLO")
+    parser = argparse.ArgumentParser(description="Detection Only with Grounding DINO")
     parser.add_argument("--img_path", default="data/照片5.jpg")
     parser.add_argument("--out_dir", default="results_detection")
-    parser.add_argument("--yolo_model", default="yolov8s.pt")
-    parser.add_argument("--yolo_conf", type=float, default=0.10)
-    parser.add_argument("--yolo_iou", type=float, default=0.80)
-    parser.add_argument("--yolo_classes", default="")
-    parser.add_argument("--yolo_world", action="store_true")
-    parser.add_argument(
-        "--yolo_world_classes",
-        default="yogurt, yogurt cup, yogurt multipack, dairy product, cup, bottle, carton, pack",
-    )
+    parser.add_argument("--gd_model", default="IDEA-Research/grounding-dino-tiny")
+    parser.add_argument("--box_threshold", type=float, default=0.25)
+    parser.add_argument("--text_threshold", type=float, default=0.25)
+    parser.add_argument("--text_prompt", default="bottle. bag. product. bowl. packaging. milk carton. milk bottle. yogurt.")
     args = parser.parse_args()
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     print(f"Running Detection Only on {device}...")
@@ -97,41 +92,44 @@ def main():
         font = ImageFont.load_default()
     stem = os.path.splitext(os.path.basename(args.img_path))[0]
 
-    yolo_model = YOLO(args.yolo_model)
-    use_world = args.yolo_world or ("world" in args.yolo_model.lower())
-    if use_world and hasattr(yolo_model, "set_classes"):
-        world_classes = [c.strip() for c in args.yolo_world_classes.split(",") if c.strip()]
-        if world_classes:
-            yolo_model.set_classes(world_classes)
-    class_ids = None
-    if not use_world and args.yolo_classes:
-        requested = [c.strip().lower() for c in args.yolo_classes.split(",") if c.strip()]
-        name_map = {str(v).lower(): k for k, v in yolo_model.names.items()}
-        class_ids = [name_map[c] for c in requested if c in name_map]
-    yolo_results = yolo_model.predict(
-        image,
-        conf=args.yolo_conf,
-        iou=args.yolo_iou,
-        verbose=False,
-        device=device,
-        classes=None if use_world else class_ids,
+    print(f"Loading Grounding DINO ({args.gd_model})...")
+    processor = AutoProcessor.from_pretrained(args.gd_model)
+    model = AutoModelForZeroShotObjectDetection.from_pretrained(args.gd_model).to(device)
+
+    text_queries = [args.text_prompt]
+    inputs = processor(images=image, text=text_queries, return_tensors="pt").to(device)
+    
+    with torch.no_grad():
+        outputs = model(**inputs)
+
+    results = processor.post_process_grounded_object_detection(
+        outputs,
+        inputs.input_ids,
+        threshold=args.box_threshold,
+        text_threshold=args.text_threshold,
+        target_sizes=[image.size[::-1]]
     )
-    yolo_boxes = np.empty((0, 4), dtype=np.float32)
-    yolo_scores = np.empty((0,), dtype=np.float32)
-    if yolo_results and yolo_results[0].boxes is not None and len(yolo_results[0].boxes) > 0:
-        yolo_boxes = yolo_results[0].boxes.xyxy.cpu().numpy()
-        yolo_scores = yolo_results[0].boxes.conf.cpu().numpy()
-    print(f"YOLO candidates before filter: {len(yolo_boxes)}")
-    if len(yolo_boxes) > 0:
-        keep_indices = filter_contained_boxes(yolo_boxes, yolo_scores)
-        yolo_boxes = yolo_boxes[keep_indices]
-        yolo_scores = yolo_scores[keep_indices]
-    print(f"YOLO candidates after filter: {len(yolo_boxes)}")
-    yolo_image = image.copy()
-    draw_boxes(yolo_image, yolo_boxes, yolo_scores, "red", font)
-    yolo_out = os.path.join(args.out_dir, f"{stem}_YOLO.jpg")
-    yolo_image.save(yolo_out)
-    print(f"Saved YOLO visualization to {yolo_out}")
+
+    boxes = np.empty((0, 4), dtype=np.float32)
+    scores = np.empty((0,), dtype=np.float32)
+
+    if len(results) > 0 and len(results[0]["boxes"]) > 0:
+        boxes = results[0]["boxes"].cpu().numpy()
+        scores = results[0]["scores"].cpu().numpy()
+
+    print(f"Candidates before filter: {len(boxes)}")
+    # Filtering RESTORED as per user request (keep small boxes, remove containers)
+    if len(boxes) > 0:
+        keep_indices = filter_contained_boxes(boxes, scores)
+        boxes = boxes[keep_indices]
+        scores = scores[keep_indices]
+    print(f"Candidates after filter: {len(boxes)}")
+
+    out_image = image.copy()
+    draw_boxes(out_image, boxes, scores, "red", font)
+    out_path = os.path.join(args.out_dir, f"{stem}_GD.jpg")
+    out_image.save(out_path)
+    print(f"Saved visualization to {out_path}")
 
 if __name__ == "__main__":
     main()
