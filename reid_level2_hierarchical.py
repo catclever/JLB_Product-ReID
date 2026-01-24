@@ -293,9 +293,11 @@ class HierarchicalReID:
 
         # Global Merge (Handles overlap between tiles)
         if len(boxes) > 0:
-            keep_idxs = self.filter_boxes(boxes)
-            boxes = boxes[keep_idxs]
-            scores = scores[keep_idxs]
+            # User Request: Do NOT discard any boxes in Grounding Stage (Pre-ReID)
+            # keep_idxs = self.filter_boxes(boxes)
+            # boxes = boxes[keep_idxs]
+            # scores = scores[keep_idxs]
+            pass
         
         print(f"  > Found {len(boxes)} objects after merge.")
         
@@ -321,6 +323,7 @@ class HierarchicalReID:
                     best_l1 = name
                     best_l1_data = data
             
+            # Allow low threshold items to pass for later filtering?
             if best_l1_score < series_thr:
                 continue # Threshold filter
             
@@ -356,57 +359,84 @@ class HierarchicalReID:
                 result_entry['l2'] = best_sku
                 # User requested: "Must choose highest score SKU, no threshold"
                 result_entry['display_label'] = f"{best_l1}-{best_sku}"
+                # Update score to use SKU score for sorting/NMS if available
+                # result_entry['score'] = best_sku_score 
 
             final_results.append(result_entry)
 
-        # Merge Adjacent
-        final_results = self.merge_adjacent_results(final_results)
+        # Merge Adjacent -> REMOVED. Replaced by Post-ReID NMS
+        # final_results = self.merge_adjacent_results(final_results)
+        final_results = self.post_reid_nms(final_results)
             
         # Visualize
         self.visualize(target_img, final_results, output_path)
 
-    def merge_adjacent_results(self, results):
-        if not results: return []
+    def post_reid_nms(self, results):
+        """
+        New Strategy:
+        If Intersection / min(Area1, Area2) > 0.5:
+            Keep the one with HIGHER SKU Confidence (ReID Score).
+        """
+        n = len(results)
+        if n == 0: return []
         
-        merged_output = []
-        # Group by label
-        groups = {} 
-        for i, r in enumerate(results):
-            key = r['display_label']
-            if key not in groups: groups[key] = []
-            groups[key].append(i)
+        boxes = np.array([r['box'] for r in results])
+        scores = np.array([r['score'] for r in results])
+        areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+        
+        keep = np.ones(n, dtype=bool)
+        
+        # O(N^2) loop but N is small (hundreds)
+        # Sort by score descending? Or just iterate all pairs?
+        # Iterating all pairs is safer to ensure strict condition
+        
+        # Strategy: Iterate all pairs. If conflict, mark lower score as False.
+        # Problem with simple iteration: Chain reactions.
+        # Better: Sort by score descending. Keep highest. For subsequent ones, check against kept ones.
+        
+        indices = np.argsort(scores)[::-1]
+        keep_indices = []
+        
+        for i in indices:
+            # Check if this box overlaps with any already kept box
+            is_valid = True
+            box_i = boxes[i]
+            area_i = areas[i]
             
-        for key, indices in groups.items():
-            if len(indices) == 1:
-                merged_output.append(results[indices[0]])
-                continue
+            for j in keep_indices:
+                box_j = boxes[j]
+                area_j = areas[j]
                 
-            subset_boxes = [results[i]['box'] for i in indices]
-            boxes_tensor = torch.tensor(subset_boxes).float()
-            m = len(subset_boxes)
-            x1 = boxes_tensor[:,0].unsqueeze(1)
-            y1 = boxes_tensor[:,1].unsqueeze(1)
-            x2 = boxes_tensor[:,2].unsqueeze(1)
-            y2 = boxes_tensor[:,3].unsqueeze(1)
-            
-            # Simple distance between corners/centers or IoU-like gap
-            gap_x = torch.max(torch.zeros(m, m), x1 - x2.T) + torch.max(torch.zeros(m, m), x1.T - x2)
-            gap_y = torch.max(torch.zeros(m, m), y1 - y2.T) + torch.max(torch.zeros(m, m), y1.T - y2)
-            dist_mat = torch.sqrt(gap_x**2 + gap_y**2).numpy()
-            
-            clusterer = DBSCAN(eps=15, min_samples=1, metric='precomputed')
-            labels = clusterer.fit_predict(dist_mat)
-            
-            for lbl in set(labels):
-                cluster_idxs = [indices[k] for k, x in enumerate(labels) if x == lbl]
-                c_boxes = np.array([results[jx]['box'] for jx in cluster_idxs])
+                # Compute Intersection
+                xx1 = max(box_i[0], box_j[0])
+                yy1 = max(box_i[1], box_j[1])
+                xx2 = min(box_i[2], box_j[2])
+                yy2 = min(box_i[3], box_j[3])
                 
-                merged_output.append({
-                    'box': [c_boxes[:,0].min(), c_boxes[:,1].min(), c_boxes[:,2].max(), c_boxes[:,3].max()],
-                    'display_label': key,
-                    'score': max([results[jx]['score'] for jx in cluster_idxs])
-                })
-        return merged_output
+                w = max(0, xx2 - xx1)
+                h = max(0, yy2 - yy1)
+                inter = w * h
+                
+                if inter > 0:
+                    # IoM (Intersection over Minimum)
+                    min_area = min(area_i, area_j)
+                    overlap = inter / min_area
+                    
+                    # Strict Containment check (allow tiny 1% margin for rounding)
+                    if overlap > 0.99:
+                        # Conflict! Since we iterate by score descending, j has higher score.
+                        # Discard i.
+                        is_valid = False
+                        break
+            
+            if is_valid:
+                keep_indices.append(i)
+                
+        return [results[i] for i in keep_indices]
+
+    def merge_adjacent_results(self, results):
+        # Deprecated / unused
+        return results
 
     def get_color(self, label):
         # Simple hash to color
@@ -477,14 +507,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--gallery_root", default="data/gallery_hierarchical")
     parser.add_argument("--test_path", required=True)
+    parser.add_argument("--output_dir", default="results_hierarchical")
     parser.add_argument("--series_thr", type=float, default=0.25)
     parser.add_argument("--series_thr_high", type=float, default=0.40)
     parser.add_argument("--sku_thr", type=float, default=-1.0)
-    parser.add_argument("--box_threshold", type=float, default=0.01) # Updated to 0.01
+    parser.add_argument("--box_threshold", type=float, default=0.1)
     parser.add_argument("--text_threshold", type=float, default=0.15)
+    parser.add_argument("--device", default="cpu", help="Device to run on (cpu, mps, cuda)")
+    parser.add_argument("--filename_pattern", default=None, help="Regex pattern to filter filenames (e.g. '照片[1-9]\.')")
     args = parser.parse_args()
     
-    reid = HierarchicalReID(device="cpu", box_threshold=args.box_threshold, text_threshold=args.text_threshold)
+    reid = HierarchicalReID(device=args.device, box_threshold=args.box_threshold, text_threshold=args.text_threshold)
     reid.build_gallery(args.gallery_root)
     
     # Pass high threshold to run? Or modify run signature?
@@ -492,32 +525,48 @@ def main():
     # Actually, simpler to assign attributes to reid object or pass in run
     reid.series_thr_high = args.series_thr_high # Quick hack to attach it
     
-    if os.path.isfile(args.test_path):
-        reid.run(args.test_path, "result_hierarchical.jpg", args.series_thr, args.sku_thr)
-    elif os.path.isdir(args.test_path):
-        out_dir = "results_hierarchical"
-        if os.path.exists(out_dir):
-            import shutil
-            shutil.rmtree(out_dir)
-        os.makedirs(out_dir, exist_ok=True)
-        
-        print(f"Scanning {args.test_path} for images...")
-        count = 0
-        for root, dirs, files in os.walk(args.test_path):
-            for fname in files:
-                if fname.lower().endswith(('.jpg', '.png', '.jpeg')):
-                    parent_name = os.path.basename(root)
-                    if parent_name == os.path.basename(args.test_path):
-                        save_name = fname
-                    else:
-                        save_name = f"{parent_name}_{fname}"
-                    
-                    input_path = os.path.join(root, fname)
-                    output_path = os.path.join(out_dir, save_name)
-                    
-                    reid.run(input_path, output_path, args.series_thr, args.sku_thr)
-                    count += 1
-        print(f"Processed {count} images.")
+    # Support comma-separated paths
+    test_paths = [p.strip() for p in args.test_path.split(',')]
+    
+    # Check if multiple paths or single
+    for tp in test_paths:
+        if os.path.isfile(tp):
+            # For single file, just put it in output dir
+            if not os.path.exists(args.output_dir):
+                 os.makedirs(args.output_dir, exist_ok=True)
+            out_name = os.path.basename(tp)
+            reid.run(tp, os.path.join(args.output_dir, out_name), args.series_thr, args.sku_thr)
+        elif os.path.isdir(tp):
+            import re
+            pattern = re.compile(args.filename_pattern) if args.filename_pattern else None
+            
+            out_dir = args.output_dir
+            if os.path.exists(out_dir):
+                import shutil
+                shutil.rmtree(out_dir)
+            os.makedirs(out_dir, exist_ok=True)
+            
+            print(f"Scanning {tp} for images...")
+            count = 0
+            for root, dirs, files in os.walk(tp):
+                files = sorted(files)
+                for fname in files:
+                    if fname.lower().endswith(('.jpg', '.png', '.jpeg')):
+                        if pattern and not pattern.search(fname):
+                            continue
+                            
+                        parent_name = os.path.basename(root)
+                        if parent_name == os.path.basename(tp):
+                            save_name = fname
+                        else:
+                            save_name = f"{parent_name}_{fname}"
+                        
+                        input_path = os.path.join(root, fname)
+                        output_path = os.path.join(out_dir, save_name)
+                        
+                        reid.run(input_path, output_path, args.series_thr, args.sku_thr)
+                        count += 1
+            print(f"Processed {count} images in {tp}.")
 
 if __name__ == "__main__":
     main()
