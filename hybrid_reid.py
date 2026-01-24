@@ -275,7 +275,7 @@ class HybridReID:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--test_path", default="data/陈列图/太原/整体专背 (3).jpg")
+    parser.add_argument("--test_path", default="data/陈列图")
     parser.add_argument("--gallery_dir", default="data/gallery_hierarchical")
     parser.add_argument("--output_dir", default="results_owl")
     parser.add_argument("--box_thr", type=float, default=0.6)
@@ -287,8 +287,25 @@ def main():
     reid = HybridReID()
     reid.build_gallery(args.gallery_dir)
     
-    out_name = os.path.basename(args.test_path).replace(".jpg", "_owl.jpg")
-    reid.run(args.test_path, os.path.join(args.output_dir, out_name), box_thr=args.box_thr)
+    if os.path.isfile(args.test_path):
+        out_name = os.path.basename(args.test_path).replace(".jpg", "_owl.jpg")
+        reid.run(args.test_path, os.path.join(args.output_dir, out_name), box_thr=args.box_thr)
+    elif os.path.isdir(args.test_path):
+        print(f"Scanning {args.test_path}...")
+        for root, dirs, files in os.walk(args.test_path):
+            for fname in files:
+                if fname.lower().endswith(('.jpg', '.png', '.jpeg')):
+                    input_path = os.path.join(root, fname)
+                    
+                    # Create Subfolder structure in output
+                    rel_path = os.path.relpath(root, args.test_path)
+                    if rel_path == ".":
+                         save_name = fname
+                    else:
+                         save_name = f"{rel_path}_{fname}".replace("/", "_")
+                    
+                    out_path = os.path.join(args.output_dir, save_name)
+                    reid.run(input_path, out_path, box_thr=args.box_thr)
 
 if __name__ == "__main__":
     main()
