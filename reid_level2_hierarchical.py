@@ -9,30 +9,52 @@ from sklearn.cluster import DBSCAN
 import numpy as np
 
 class HierarchicalReID:
-    def __init__(self, device="cpu", box_threshold=0.25, text_threshold=0.25):
+    def __init__(self, device="cpu", box_threshold=0.25, text_threshold=0.25, model_type="dino", load_detector=True):
         if device == "cuda":
             device = "mps" if torch.backends.mps.is_available() else "cpu"
         if device == "mps" and not torch.backends.mps.is_available():
             device = "cpu"
         self.device = device
-        print(f"Initializing Hierarchical ReID on {self.device}...")
+        self.model_type = model_type.lower()
+        print(f"Initializing Hierarchical ReID ({self.model_type}) on {self.device}...")
         
-        print("Loading Grounding DINO...")
-        self.gd_id = "IDEA-Research/grounding-dino-tiny"
-        self.gd_processor = AutoProcessor.from_pretrained(self.gd_id)
-        self.gd_model = AutoModelForZeroShotObjectDetection.from_pretrained(self.gd_id).to(self.device)
+        if load_detector:
+            print("Loading Grounding DINO...")
+            self.gd_id = "IDEA-Research/grounding-dino-tiny"
+            self.gd_processor = AutoProcessor.from_pretrained(self.gd_id)
+            self.gd_model = AutoModelForZeroShotObjectDetection.from_pretrained(self.gd_id).to(self.device)
+        else:
+            self.gd_processor = None
+            self.gd_model = None
+            
         self.box_thr = box_threshold
         self.text_thr = text_threshold
         
-        # 2. DINOv2 (Feature Extraction)
-        print("Loading DINOv2...")
-        self.feat_id = "facebook/dinov2-small"
-        try:
-            self.feat_processor = AutoImageProcessor.from_pretrained(self.feat_id, local_files_only=True)
-            self.feat_model = AutoModel.from_pretrained(self.feat_id, local_files_only=True).to(self.device)
-        except:
-             self.feat_processor = AutoImageProcessor.from_pretrained(self.feat_id)
-             self.feat_model = AutoModel.from_pretrained(self.feat_id).to(self.device)
+        # 2. Feature Extractor
+        if self.model_type == "siglip":
+            print("Loading SigLIP (google/siglip-so400m-patch14-384)...")
+            self.feat_id = "google/siglip-so400m-patch14-384"
+            self.feat_size = 384
+            # SigLIP requires SiglipModel
+            from transformers import SiglipModel
+            try:
+                self.feat_processor = AutoProcessor.from_pretrained(self.feat_id)
+                self.feat_model = SiglipModel.from_pretrained(self.feat_id).to(self.device)
+            except Exception as e:
+                print(f"Error loading {self.feat_id}: {e}")
+                raise e
+        else:
+            # Default to DINOv2
+            print("Loading DINOv2...")
+            self.feat_id = "facebook/dinov2-base"
+            self.feat_size = 224
+            try:
+                self.feat_processor = AutoImageProcessor.from_pretrained(self.feat_id)
+                self.feat_model = AutoModel.from_pretrained(self.feat_id).to(self.device)
+            except Exception as e:
+                print(f"Error loading {self.feat_id}: {e}")
+                self.feat_processor = AutoImageProcessor.from_pretrained(self.feat_id)
+                self.feat_model = AutoModel.from_pretrained(self.feat_id).to(self.device)
         
         # Gallery Structure:
         # {
@@ -44,13 +66,53 @@ class HierarchicalReID:
         # }
         self.gallery = {}
 
+    def letterbox_image(self, image, size=224):
+        '''resize image with unchanged aspect ratio using padding'''
+        iw, ih = image.size
+        w, h = size, size
+        scale = min(w/iw, h/ih)
+        nw = int(iw * scale)
+        nh = int(ih * scale)
+
+        image = image.resize((nw, nh), Image.BICUBIC)
+        new_image = Image.new('RGB', (w, h), (128, 128, 128)) # Pad with gray
+        new_image.paste(image, ((w-nw)//2, (h-nh)//2))
+        return new_image
+
     def extract_feature(self, image):
-        inputs = self.feat_processor(images=image, return_tensors="pt").to(self.device)
-        with torch.no_grad():
-            outputs = self.feat_model(**inputs)
-            emb = outputs.last_hidden_state[:, 0, :]
-            emb = F.normalize(emb, p=2, dim=-1)
-        return emb
+        # Custom Preprocessing: Letterbox Resize
+        img_processed = self.letterbox_image(image, size=self.feat_size)
+        
+        # Disable default resize/crop
+        # Note: SiglipProcessor might use 'images' or 'pixel_values'
+        if self.model_type == "siglip":
+             inputs = self.feat_processor(images=img_processed, do_resize=False, do_center_crop=False, do_rescale=True, return_tensors="pt").to(self.device)
+             with torch.no_grad():
+                # SigLIP: get_image_features returns pooled output (Attention Pooling)
+                # It is already normalized? The documentation says "The model outputs ... are normalized" usually for LiP?
+                # SiglipModel output: last_hidden_state, pooler_output
+                # Usually we use model.get_image_features(**inputs)
+                outputs = self.feat_model.get_image_features(**inputs)
+                emb = F.normalize(outputs, p=2, dim=-1)
+             return emb
+        else:
+            # DINOv2
+            inputs = self.feat_processor(images=img_processed, do_resize=False, do_center_crop=False, return_tensors="pt").to(self.device)
+            
+            with torch.no_grad():
+                outputs = self.feat_model(**inputs)
+                # Use GeM Pooling on Patch Tokens (Skip CLS)
+                # Last hidden state: (B, N+1, D) -> (B, N, D)
+                patch_tokens = outputs.last_hidden_state[:, 1:, :]
+                
+                # GeM Pooling: f = (mean(x^p))^(1/p)
+                p = 3.0
+                # Clamp for numerical stability
+                patch_tokens = patch_tokens.clamp(min=1e-6)
+                gem = torch.mean(patch_tokens.pow(p), dim=1).pow(1.0/p)
+                
+                emb = F.normalize(gem, p=2, dim=-1)
+            return emb
 
     def detect_boxes(self, image):
         text_queries = ["bottle. bag. product. bowl. packaging. milk carton. milk bottle. yogurt."]
@@ -90,50 +152,77 @@ class HierarchicalReID:
             if has_images:
                 # Treated as LEAF Class (Single Level)
                 embs = []
+                img_paths = []
                 for fname in os.listdir(entry_path):
                     if not fname.lower().endswith(('.jpg', '.png', '.jpeg')): continue
                     try:
-                        img = Image.open(os.path.join(entry_path, fname)).convert("RGB")
+                        fpath = os.path.join(entry_path, fname)
+                        img = Image.open(fpath).convert("RGB")
                         embs.append(self.extract_feature(img))
+                        img_paths.append(fpath)
                     except: pass
                 
                 if embs:
-                    center = F.normalize(torch.mean(torch.cat(embs, dim=0), dim=0, keepdim=True), p=2, dim=-1)
+                    # Concatenate to (N, D) tensor
+                    embs_tensor = torch.cat(embs, dim=0)
+                    center = F.normalize(torch.mean(embs_tensor, dim=0, keepdim=True), p=2, dim=-1)
+                    
                     self.gallery[entry_name] = {
                         "type": "leaf",
-                        "center": center
+                        "center": center,
+                        "embs": embs_tensor.to(self.device),
+                        "paths": img_paths # Store paths (aligned)
                     }
                     print(f"  [Leaf] '{entry_name}': {len(embs)} samples")
             else:
                 # Treated as SERIES (Two Level)
                 series_embs = []
                 sku_centers = {}
+                sku_embs = {} 
+                sku_paths = {} # Store paths
+                
+                start_idx = 0
+                all_paths = []
                 
                 for sku_name in os.listdir(entry_path):
                     sku_path = os.path.join(entry_path, sku_name)
                     if not os.path.isdir(sku_path) or sku_name.startswith("."): continue
                     
                     sub_embs = []
+                    sub_paths = []
                     for fname in os.listdir(sku_path):
                         if not fname.lower().endswith(('.jpg', '.png', '.jpeg')): continue
                         try:
-                            img = Image.open(os.path.join(sku_path, fname)).convert("RGB")
+                            fpath = os.path.join(sku_path, fname)
+                            img = Image.open(fpath).convert("RGB")
                             auth_emb = self.extract_feature(img)
                             sub_embs.append(auth_emb)
                             series_embs.append(auth_emb)
+                            sub_paths.append(fpath)
+                            all_paths.append(fpath)
                         except: pass
                     
                     if sub_embs:
-                        s_center = F.normalize(torch.mean(torch.cat(sub_embs, dim=0), dim=0, keepdim=True), p=2, dim=-1)
+                        # Stack sub_embs
+                        sub_embs_tensor = torch.cat(sub_embs, dim=0)
+                        s_center = F.normalize(torch.mean(sub_embs_tensor, dim=0, keepdim=True), p=2, dim=-1)
                         sku_centers[sku_name] = s_center
+                        sku_embs[sku_name] = sub_embs_tensor.to(self.device)
+                        sku_paths[sku_name] = sub_paths
                         print(f"    SKU '{sku_name}': {len(sub_embs)} samples")
 
                 if series_embs:
-                    series_center = F.normalize(torch.mean(torch.cat(series_embs, dim=0), dim=0, keepdim=True), p=2, dim=-1)
+                    # Stack all series embs
+                    series_embs_tensor = torch.cat(series_embs, dim=0)
+                    series_center = F.normalize(torch.mean(series_embs_tensor, dim=0, keepdim=True), p=2, dim=-1)
                     self.gallery[entry_name] = {
                         "type": "series",
                         "center": series_center,
-                        "skus": sku_centers
+                        "embs": series_embs_tensor.to(self.device),
+                        "paths": all_paths, # Store all paths
+                        "skus": sku_centers,
+                        "skus_embs": sku_embs,
+                        "skus_paths": sku_paths
                     }
                     print(f"  [Series] '{entry_name}': {len(sku_centers)} SKUs")
 
@@ -215,7 +304,7 @@ class HierarchicalReID:
         # Deduplicate tiles (just in case logic produces duplicates at edges)
         return list(set(tiles))
 
-    def run(self, target_path, output_path, series_thr=0.4, sku_thr=0.4):
+    def run(self, target_path, output_path, series_thr=0.4, sku_thr=0.4, match_mode="all", top_k=1):
         print(f"Processing {target_path}...")
         try:
             target_img = Image.open(target_path).convert("RGB")
@@ -317,9 +406,28 @@ class HierarchicalReID:
             best_l1_data = None
             
             for name, data in self.gallery.items():
-                sim = (emb @ data['center'].T).item()
-                if sim > best_l1_score:
-                    best_l1_score = sim
+                score = -1.0
+                
+                # Center Mode
+                if match_mode == "center":
+                    score = (emb @ data['center'].T).item()
+                
+                # All/Hybrid Mode
+                elif match_mode == "all":
+                    # Vectorized Top-K
+                    # emb: (1, D), data['embs']: (N, D)
+                    sims = torch.matmul(emb, data['embs'].T) # (1, N)
+                    
+                    if top_k == 1:
+                        score = sims.max().item()
+                    else:
+                        # Ensure k is not larger than N
+                        k = min(top_k, sims.size(1))
+                        top_vals, _ = torch.topk(sims, k, dim=1)
+                        score = top_vals.mean().item()
+                        
+                if score > best_l1_score:
+                    best_l1_score = score
                     best_l1 = name
                     best_l1_data = data
             
@@ -346,14 +454,31 @@ class HierarchicalReID:
             # --- Stage 2: Level 2 Matching (If Series) ---
             if best_l1_data['type'] == 'series':
                 result_entry['is_leaf'] = False
-                sku_centers = best_l1_data['skus']
                 best_sku = "Unknown"
                 best_sku_score = -1.0
                 
-                for sku_name, sku_center in sku_centers.items():
-                    sim = (emb @ sku_center.T).item()
-                    if sim > best_sku_score:
-                        best_sku_score = sim
+                sku_data_map = best_l1_data['skus'] if match_mode == 'center' else best_l1_data['skus_embs']
+                
+                for sku_name, sku_content in sku_data_map.items():
+                    score = -1.0
+                    
+                    if match_mode == "center":
+                         # sku_content is center tensor
+                         score = (emb @ sku_content.T).item()
+                    elif match_mode == "all":
+                        # Vectorized Top-K
+                        # sku_content is tensor (N, D)
+                        sims = torch.matmul(emb, sku_content.T) # (1, N)
+                        
+                        if top_k == 1:
+                            score = sims.max().item()
+                        else:
+                            k = min(top_k, sims.size(1))
+                            top_vals, _ = torch.topk(sims, k, dim=1)
+                            score = top_vals.mean().item()
+                            
+                    if score > best_sku_score:
+                        best_sku_score = score
                         best_sku = sku_name
                 
                 result_entry['l2'] = best_sku
@@ -488,8 +613,16 @@ class HierarchicalReID:
                 if "?" not in label:
                     label += "?"
             else:
-                color = self.get_color(label.split('-')[0]) # Color by Series/L1
+                try:
+                    color = self.get_color(label.split('-')[0]) # Color by Series/L1
+                except: color = (255, 0, 0)
             
+            # Ensure valid box
+            x1, y1, x2, y2 = box
+            if x1 > x2: x1, x2 = x2, x1
+            if y1 > y2: y1, y2 = y2, y1
+            box = [x1, y1, x2, y2]
+
             draw.rectangle(box, outline=color, width=3)
             
             # Clamp text position
@@ -515,6 +648,8 @@ def main():
     parser.add_argument("--text_threshold", type=float, default=0.15)
     parser.add_argument("--device", default="cpu", help="Device to run on (cpu, mps, cuda)")
     parser.add_argument("--filename_pattern", default=None, help="Regex pattern to filter filenames (e.g. '照片[1-9]\.')")
+    parser.add_argument("--match_mode", default="all", choices=["center", "all"], help="center or all")
+    parser.add_argument("--top_k", type=int, default=1, help="Top K average for all mode")
     args = parser.parse_args()
     
     reid = HierarchicalReID(device=args.device, box_threshold=args.box_threshold, text_threshold=args.text_threshold)
@@ -535,7 +670,7 @@ def main():
             if not os.path.exists(args.output_dir):
                  os.makedirs(args.output_dir, exist_ok=True)
             out_name = os.path.basename(tp)
-            reid.run(tp, os.path.join(args.output_dir, out_name), args.series_thr, args.sku_thr)
+            reid.run(tp, os.path.join(args.output_dir, out_name), args.series_thr, args.sku_thr, args.match_mode, args.top_k)
         elif os.path.isdir(tp):
             import re
             pattern = re.compile(args.filename_pattern) if args.filename_pattern else None
@@ -564,7 +699,7 @@ def main():
                         input_path = os.path.join(root, fname)
                         output_path = os.path.join(out_dir, save_name)
                         
-                        reid.run(input_path, output_path, args.series_thr, args.sku_thr)
+                        reid.run(input_path, output_path, args.series_thr, args.sku_thr, args.match_mode, args.top_k)
                         count += 1
             print(f"Processed {count} images in {tp}.")
 
