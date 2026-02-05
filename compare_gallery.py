@@ -4,9 +4,7 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 import pandas as pd
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-repo_root = os.path.dirname(current_dir)
-sys.path.append(repo_root)
+
 
 from reid_level2_hierarchical import HierarchicalReID
 import torch

@@ -8,11 +8,7 @@ from pathlib import Path
 from sam2.build_sam import build_sam2
 from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
 
-# Add current directory to path to import local modules
-current_dir = os.path.dirname(os.path.abspath(__file__))
-sys.path.append(current_dir)
-
-from milk_split_target import save_segmented_instances
+from data_process.utils import save_segmented_instances
 
 def main():
     parser = argparse.ArgumentParser(description="Run SAM2 segmentation on an image.")

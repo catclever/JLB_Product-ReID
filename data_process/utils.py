@@ -1,14 +1,8 @@
-import torch
-import numpy as np
-from PIL import Image
 import cv2
+import numpy as np
 import os
+from PIL import Image
 from pathlib import Path
-
-# 假设你已经有了SAM2的相关导入
-from sam2.build_sam import build_sam2
-from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
-
 
 def extract_instance(original_image, mask, instance_id, padding_ratio=0.05, bg_color=(255, 255, 255),
                      min_area_threshold=100):
@@ -36,7 +30,7 @@ def extract_instance(original_image, mask, instance_id, padding_ratio=0.05, bg_c
         # 2. 检查掩码面积是否过小
         mask_area = cv2.countNonZero(binary_mask)
         if mask_area < min_area_threshold:
-            print(f"实例 {instance_id} 面积过小 ({mask_area} 像素), 跳过")
+            # print(f"实例 {instance_id} 面积过小 ({mask_area} 像素), 跳过")
             return None
 
         # 3. 寻找掩码的轮廓和边界框
@@ -105,8 +99,8 @@ def extract_instance(original_image, mask, instance_id, padding_ratio=0.05, bg_c
 
     except Exception as e:
         print(f"提取实例 {instance_id} 时出错: {str(e)}")
-        import traceback
-        traceback.print_exc()
+        # import traceback
+        # traceback.print_exc()
         return None
 
 
@@ -295,62 +289,5 @@ def visualize_results(image, masks, instance_info, output_path='./segmented_prod
     # 保存可视化结果
     vis_path = Path(output_path) / "segmentation_visualization.png"
     plt.savefig(vis_path, dpi=150, bbox_inches='tight')
-    plt.show()
-
+    # plt.show() # headless env
     print(f"可视化结果已保存到: {vis_path}")
-
-
-# 主程序
-if __name__ == "__main__":
-    # 设置设备
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"使用设备: {device}")
-
-    # 加载SAM2模型
-    sam2_checkpoint = "checkpoints/sam2.1_hiera_large.pt"
-    model_cfg = "configs/sam2.1/sam2.1_hiera_l.yaml"
-
-    torch.cuda.empty_cache()
-    sam2 = build_sam2(model_cfg, sam2_checkpoint, device=device, apply_postprocessing=False)
-    mask_generator = SAM2AutomaticMaskGenerator(sam2)
-
-    # 加载图像
-    # image_path = 'images/微信图片_20260125124434_1_11.png'
-    image_path = 'images/中百仓储/全景照片 (1).jpg'
-    image = Image.open(image_path)
-    image_np = np.array(image.convert("RGB"))
-    print(f"图像加载成功: {image_path}")
-    print(f"图像尺寸: {image_np.shape}")
-
-    print("开始分割...")
-    masks = mask_generator.generate(image_np)
-    print(f"分割完成，检测到 {len(masks)} 个区域")
-
-    # 保存分割结果
-    output_dir = './segmented_results'
-    instance_info = save_segmented_instances(
-        image_np,
-        masks,
-        output_dir=output_dir,
-        padding_ratio=0.1,  # 10%的填充
-        bg_color=(255, 255, 255),  # 白色背景，设置为None则为透明背景
-        min_area_threshold=500,  # 最小面积阈值
-        save_original_with_masks=True  # 保存带掩码的原始图像
-    )
-
-    # 可视化结果
-    if instance_info:
-        visualize_results(image_np, masks, instance_info, output_dir)
-
-    print("\n=== 分割结果统计 ===")
-    print(f"原始图像: {image_path}")
-    print(f"图像尺寸: {image_np.shape[1]}x{image_np.shape[0]}")
-    print(f"检测到的区域数量: {len(masks)}")
-    print(f"成功提取的实例数量: {len(instance_info)}")
-    print(f"输出目录: {output_dir}")
-
-    # 显示前5个实例的信息
-    if instance_info:
-        print("\n前5个实例的信息:")
-        for i, info in enumerate(instance_info[:5]):
-            print(f"  实例 {info['id']}: 文件={info['filename']}, 面积={info['area']}像素, 尺寸={info['image_size']}")
